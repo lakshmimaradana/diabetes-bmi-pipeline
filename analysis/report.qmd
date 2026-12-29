@@ -1,0 +1,249 @@
+---
+title: "BMI, physical activity and diabetes in U.S. adults (NHANES 2009-2012)"
+subtitle: "A reproducible R pipeline: cleaning, cohort construction, survey-weighted models, survival and mixed models"
+author: "Lakshmi Tulasi Maradana"
+date: "2026-12-29"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    code-fold: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(dplyr)
+library(ggplot2)
+library(survey)
+library(survival)
+library(lme4)
+library(broom)
+
+# Project functions (documented and unit-tested in tests/testthat)
+for (f in list.files(here_path <- "../R", full.names = TRUE, pattern = "\\.R$")) source(f)
+
+load("../data/NHANESraw.rda")
+raw <- NHANESraw
+```
+
+## Key findings
+
+- In U.S. adults aged 20 to 79, diagnosed diabetes rises from about 4% at normal
+  BMI to about 18% with obesity (survey-weighted).
+- After adjusting for age, sex, race/ethnicity, physical activity and income,
+  obesity is linked to about 4 times the odds of diagnosed diabetes compared with
+  normal BMI; the result barely changes when income is left out.
+- Physical activity is linked to lower odds, and low income to higher odds.
+- In the Diabetic Retinopathy Study, laser treatment roughly halved the hazard of
+  severe vision loss (Cox model with robust errors), and a mixed model with a
+  random effect for patient agrees on the direction.
+
+## 1. Question
+
+Among U.S. adults aged 20 to 79, how strongly is BMI category linked to diagnosed
+diabetes after accounting for age, sex, race/ethnicity, physical activity and
+income? The data are the public NHANES 2009-10 and 2011-12 survey cycles
+(`r format(nrow(raw), big.mark = ",")` participants).
+
+## 2. Cleaning BMI
+
+BMI is recalculated from measured weight and height after removing implausible
+values (rules and reasons in `docs/decision_log.md`).
+
+```{r clean}
+cleaned <- raw |> clean_bmi() |> derive_variables()
+
+bmi_check <- tibble(
+  check = c("Weight set to missing (implausible)",
+            "Height set to missing (implausible)",
+            "Recorded BMI differs from recalculated BMI by > 1",
+            "Cleaned BMI available"),
+  n = c(sum(!is.na(raw$Weight) & is.na(cleaned$weight_clean)),
+        sum(!is.na(raw$Height) & is.na(cleaned$height_clean)),
+        sum(cleaned$bmi_mismatch, na.rm = TRUE),
+        sum(!is.na(cleaned$bmi_clean)))
+)
+knitr::kable(bmi_check, format.args = list(big.mark = ","))
+```
+
+Most removals are children, whose weight and height fall below the adult
+limits; they are excluded from the cohort anyway. No recorded BMI disagreed with
+the recalculated value by more than 1 unit, which confirms that the BMI field is
+consistent with measured weight and height.
+
+## 3. Building the cohort
+
+```{r cohort}
+res <- build_cohort(cleaned)
+cohort <- res$cohort
+knitr::kable(res$flow, format.args = list(big.mark = ","),
+             col.names = c("Step", "Remaining", "Removed"))
+```
+
+## 4. Missing data
+
+```{r missing}
+model_vars <- c("diabetes", "bmi_cat", "age_group", "sex", "Race1",
+                "phys_active", "low_income")
+knitr::kable(missing_summary(cohort, model_vars),
+             col.names = c("Variable", "Missing", "% missing"))
+```
+
+Income is the variable most often missing. The main model uses complete cases;
+a sensitivity model drops income to keep more people and checks whether the BMI
+results change (Section 6).
+
+## 5. Diabetes by BMI category (survey-weighted)
+
+NHANES oversamples some groups, so estimates use the exam weights (divided by 2
+because two cycles are combined), strata and primary sampling units.
+
+```{r design}
+# Design built on all participants, then subset, so variance estimates are correct
+cleaned$in_cohort <- cleaned$ID %in% cohort$ID
+cleaned$wt4yr <- cleaned$WTMEC2YR / 2
+des_all <- svydesign(ids = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~wt4yr,
+                     nest = TRUE, data = cleaned)
+des <- subset(des_all, in_cohort)
+
+prev <- svyby(~diabetes, ~bmi_cat, des, svymean, na.rm = TRUE)
+prev_df <- as.data.frame(prev) |>
+  mutate(pct = 100 * diabetes, lo = 100 * (diabetes - 1.96 * se),
+         hi = 100 * (diabetes + 1.96 * se))
+
+ggplot(prev_df, aes(bmi_cat, pct)) +
+  geom_col(fill = "#3b6e8f", width = 0.6) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.15) +
+  labs(x = "BMI category (WHO)", y = "Diagnosed diabetes (%)",
+       title = "Weighted prevalence of diagnosed diabetes by BMI category",
+       subtitle = "U.S. adults 20-79, NHANES 2009-2012; bars show 95% CI") +
+  theme_minimal(base_size = 12)
+```
+
+```{r prev-table}
+knitr::kable(prev_df |> select(bmi_cat, pct, lo, hi), digits = 1, row.names = FALSE,
+             col.names = c("BMI category", "% with diabetes", "95% CI low", "95% CI high"))
+```
+
+## 6. Survey-weighted logistic regression
+
+```{r logistic}
+# bmi_cat is ordered; use treatment contrasts against "Normal" for readable odds ratios
+des <- update(des, bmi_cat_f = relevel(factor(bmi_cat, ordered = FALSE), ref = "Normal"))
+fit <- svyglm(diabetes ~ bmi_cat_f + age_group + sex + Race1 + phys_active + low_income,
+              design = des, family = quasibinomial())
+
+or_tab <- tidy(fit, conf.int = TRUE, exponentiate = TRUE) |>
+  filter(term != "(Intercept)") |>
+  mutate(term = gsub("bmi_cat_f|age_group|Race1", "", term))
+knitr::kable(or_tab |> select(term, estimate, conf.low, conf.high, p.value),
+             digits = c(0, 2, 2, 2, 4),
+             col.names = c("Term", "Odds ratio", "95% CI low", "95% CI high", "p"))
+```
+
+```{r forest, fig.height=4.5}
+ggplot(or_tab, aes(estimate, reorder(term, estimate))) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.2) +
+  geom_point(size = 2.5, colour = "#3b6e8f") +
+  scale_x_log10() +
+  labs(x = "Odds ratio (log scale)", y = NULL,
+       title = "Adjusted odds of diagnosed diabetes") +
+  theme_minimal(base_size = 12)
+```
+
+**Sensitivity check (income removed, more people kept):**
+
+```{r sensitivity}
+fit_s <- svyglm(diabetes ~ bmi_cat_f + age_group + sex + Race1 + phys_active,
+                design = des, family = quasibinomial())
+comp <- bind_rows(
+  tidy(fit, exponentiate = TRUE) |> mutate(model = "Main (with income)"),
+  tidy(fit_s, exponentiate = TRUE) |> mutate(model = "Without income")
+) |>
+  filter(grepl("bmi_cat_f", term)) |>
+  mutate(term = gsub("bmi_cat_f", "", term)) |>
+  select(model, term, estimate)
+knitr::kable(tidyr::pivot_wider(comp, names_from = model, values_from = estimate),
+             digits = 2, col.names = c("BMI category vs. Normal", "OR, main model", "OR, without income"))
+```
+
+## 7. Survival analysis: time to vision loss in diabetic retinopathy
+
+NHANES is cross-sectional, so time-to-event methods are shown on the
+`diabetic` data set that ships with R's `survival` package (Diabetic
+Retinopathy Study): one eye per patient received laser treatment, and the
+outcome is time to severe vision loss.
+
+```{r km}
+data(diabetic, package = "survival")
+km <- survfit(Surv(time, status) ~ trt, data = diabetic)
+km_df <- broom::tidy(km) |>
+  mutate(group = ifelse(strata == "trt=1", "Treated eye", "Untreated eye"))
+
+ggplot(km_df, aes(time, estimate, colour = group)) +
+  geom_step(linewidth = 0.9) +
+  labs(x = "Months", y = "Proportion without vision loss",
+       colour = NULL, title = "Kaplan-Meier curves by laser treatment") +
+  scale_colour_manual(values = c("#3b6e8f", "#c0703c")) +
+  theme_minimal(base_size = 12)
+```
+
+```{r cox}
+# Two eyes per patient are not independent: cluster(id) gives robust standard errors
+cox <- coxph(Surv(time, status) ~ trt + age + risk + cluster(id), data = diabetic)
+knitr::kable(tidy(cox, exponentiate = TRUE, conf.int = TRUE) |>
+               select(term, estimate, conf.low, conf.high, p.value),
+             digits = 3, col.names = c("Term", "Hazard ratio", "95% CI low", "95% CI high", "p"))
+cox.zph(cox)
+```
+
+## 8. Mixed model: the same question with a random effect for patient
+
+A mixed-effects logistic model treats each patient as a cluster with their
+own baseline risk (random intercept), as another way to handle the paired eyes.
+
+```{r mixed}
+mm <- glmer(status ~ trt + scale(age) + scale(risk) + (1 | id),
+            data = diabetic, family = binomial)
+co <- summary(mm)$coefficients
+mm_tab <- data.frame(
+  term = rownames(co),
+  odds_ratio = exp(co[, "Estimate"]),
+  conf.low = exp(co[, "Estimate"] - 1.96 * co[, "Std. Error"]),
+  conf.high = exp(co[, "Estimate"] + 1.96 * co[, "Std. Error"]),
+  p.value = co[, "Pr(>|z|)"]
+)
+knitr::kable(mm_tab[-1, ], digits = 3, row.names = FALSE,
+             col.names = c("Term", "Odds ratio", "95% CI low (Wald)", "95% CI high (Wald)", "p"))
+VarCorr(mm)
+```
+
+The mixed model ignores follow-up time, so it answers "did vision loss happen
+during the study?" rather than "how soon?". Both models agree that treatment
+protects the eye. The odds ratio (about 0.29) is further from 1 than the hazard
+ratio (about 0.46) because it measures a different quantity, not because the
+models disagree.
+
+## 9. Limitations
+
+- Diabetes is self-reported diagnosed diabetes; undiagnosed diabetes is missed.
+- Cross-sectional data show association, not cause: weight can change after diagnosis.
+- Complete-case analysis assumes missing income is not related to diabetes in a
+  way the other variables do not explain; the sensitivity check is a partial test.
+- The survival and mixed-model sections use a different, older data set and are
+  included to show the methods, not to answer the NHANES question.
+
+## 10. Reproducing this report
+
+```
+Rscript tests/testthat.R                 # run unit tests
+quarto render analysis/report.qmd        # rebuild this report
+```
+
+```{r session}
+sessionInfo()
+```
